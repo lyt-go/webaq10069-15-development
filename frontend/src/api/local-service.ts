@@ -2,6 +2,8 @@ import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import { periodOutputText, readHandoffScope } from '@/domain/handoff'
+import { listHandoffBatches } from '@/data/handoff-store'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -72,6 +74,24 @@ export function runAction(key: string, id: number, action: string): ActionResult
     status: target,
     pending: target !== lastStatus && target !== '已确认',
     abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
+  }
+  // 版本对比生成当期收益时，只领用已结清的浏览器实际下载；还有补记就先等这笔办完。
+  if (key === 'compare2' && action === '生成对比') {
+    const release = String(rows[index]['生效版本'] ?? '').trim()
+    const settled = listRows('size')
+      .filter((row) => String(row['交接来源登记'] ?? '').trim() !== '' && String(row['生效版本'] ?? '') === release)
+      .map((row) => String(row['交接来源登记'] ?? '').trim())
+    const scope = readHandoffScope(release, listHandoffBatches(), [], [...new Set(settled)])
+    if (scope.state === '等待补记') {
+      return { ok: false, message: scope.message }
+    }
+    if (scope.state === '可直接领用') {
+      updated['体积差异'] = periodOutputText(scope.scope)
+      updated['数据来源'] = '浏览器实际下载'
+      updated['交接申请编号'] = scope.settledRequestIds.join(',')
+      updated['交接登记条数'] = scope.scope.registrations
+      updated['实际下载次数'] = scope.scope.downloads
+    }
   }
   const next = [...rows]
   next[index] = updated
@@ -201,20 +221,27 @@ export function importFromJSON(jsonString: string, overwrite = false): ImportRes
 
 // ===== 跨模块操作 =====
 
-// 确认"异步分块"后自动更新对应的体积统计分片编号
+// 确认"异步分块"后提示该登记能否从浏览器实际下载交接进体积统计。
+// 这里不再用「SIZE-CHUNK-<名称>」这类估算编号去匹配体积统计：
+// 体积统计只认浏览器真正取得的分片响应，交接入口在体积统计页。
 export function confirmAsyncChunkAndUpdateSize(chunkId: number): ActionResult {
   const actionResult = runAction('async_chunk', chunkId, '确认分块')
   if (!actionResult.ok) return actionResult
-  const chunkRows = listRows('async_chunk')
-  const chunk = chunkRows.find(r => Number(r.id) === chunkId)
+  const chunk = listRows('async_chunk').find(r => Number(r.id) === chunkId)
   if (!chunk) return { ok: false, message: '未找到对应异步分块' }
   const chunkName = String(chunk['分块名称'] ?? '')
+  const release = String(chunk['生效版本'] ?? '')
   const sizeRows = listRows('size')
-  const relatedSize = sizeRows.find(r => String(r['分片编号'] ?? '') === `SIZE-CHUNK-${chunkName}`)
-  if (relatedSize) {
-    return { ok: true, message: `异步分块已确认，体积统计 SPLIT-${chunkName} 已关联` }
+  const handed = sizeRows.some(
+    r => String(r['浏览器分块名称'] ?? '') === chunkName && String(r['生效版本'] ?? '') === release,
+  )
+  if (handed) {
+    return { ok: true, message: `异步分块已确认，${release} 的 ${chunkName} 已有浏览器实际下载入账` }
   }
-  return { ok: true, message: `异步分块已确认` }
+  return {
+    ok: true,
+    message: `异步分块已确认；${release} 的 ${chunkName} 还没有浏览器实际下载回执，请到体积统计页交接`,
+  }
 }
 
 // 批量确认指定模块所有待确认记录
